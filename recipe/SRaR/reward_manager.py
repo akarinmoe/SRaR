@@ -67,6 +67,72 @@ def parse_steps(response: str) -> list[tuple[int, int]]:
     return spans
 
 
+def map_char_spans_to_token_spans(tokenizer, response_str, valid_response_ids, step_spans_char):
+    """Precisely map character-level step spans to token-level spans.
+
+    The advantage tensor is indexed by the *original* generated tokens
+    (``valid_response_ids``), so token boundaries are computed against the
+    fast tokenizer's ``offset_mapping`` of ``response_str`` (which is itself
+    ``tokenizer.decode(valid_response_ids)``). A char position is mapped to the
+    first token whose span reaches it, giving a monotone char->token boundary
+    map so that adjacent steps share a boundary with no overlap or gap.
+
+    Falls back to the previous linear (char-ratio) estimate if the fast
+    tokenizer / offset mapping is unavailable or the token count does not match
+    the original response length, guaranteeing indices stay in range.
+    """
+    total_tokens = int(valid_response_ids.shape[-1]) if hasattr(valid_response_ids, "shape") else len(valid_response_ids)
+    total_chars = len(response_str)
+
+    def _linear():
+        spans = []
+        if total_chars <= 0:
+            return [[0, total_tokens]]
+        for start_char, end_char in step_spans_char:
+            start_token = max(0, min(int(start_char / total_chars * total_tokens), total_tokens))
+            end_token = max(start_token, min(int(end_char / total_chars * total_tokens), total_tokens))
+            spans.append([start_token, end_token])
+        return spans
+
+    if total_chars <= 0:
+        return [[0, total_tokens]]
+
+    # Require a fast tokenizer with offset mapping to align exactly.
+    try:
+        if not getattr(tokenizer, "is_fast", False):
+            return _linear()
+        enc = tokenizer(response_str, add_special_tokens=False, return_offsets_mapping=True)
+        offsets = enc["offset_mapping"]
+    except Exception:
+        return _linear()
+
+    # The offset mapping must correspond one-to-one with the original tokens,
+    # otherwise a token index computed here would not line up with the
+    # advantage tensor's token axis; fall back to the safe linear estimate.
+    if len(offsets) != total_tokens:
+        return _linear()
+
+    # token_starts[k] / token_ends[k] = char span covered by token k.
+    # boundary(c) = index of the first token whose end char > c (i.e. the token
+    # containing char c), clamped to [0, total_tokens]. Using the same function
+    # for both ends keeps spans contiguous and non-overlapping.
+    token_ends = [end for (_start, end) in offsets]
+
+    import bisect
+
+    def boundary(char_pos):
+        idx = bisect.bisect_right(token_ends, char_pos)
+        return max(0, min(idx, total_tokens))
+
+    spans = []
+    for start_char, end_char in step_spans_char:
+        start_token = boundary(start_char)
+        end_token = max(start_token, boundary(max(end_char - 1, start_char)) + 1 if end_char > start_char else start_token)
+        end_token = min(end_token, total_tokens)
+        spans.append([start_token, end_token])
+    return spans
+
+
 def parse_rubric_items(rubric_text: str) -> list[dict]:
     """Parse rubric items from text format."""
     items = []
@@ -425,19 +491,11 @@ class SRaRRewardManager(RewardManagerBase):
                     r_sug=self.r_sug, r_pit=self.r_pit, r_bon=self.r_bon,
                 )
 
-        # Compute step token spans
+        # Compute step token spans (precise char->token alignment)
         step_spans_char = parse_steps(response_str)
-        total_chars = len(response_str)
-        total_tokens = valid_response_length
-        if total_chars > 0:
-            for start_char, end_char in step_spans_char:
-                start_token = int(start_char / total_chars * total_tokens)
-                end_token = int(end_char / total_chars * total_tokens)
-                start_token = max(0, min(start_token, total_tokens))
-                end_token = max(start_token, min(end_token, total_tokens))
-                step_token_spans.append([start_token, end_token])
-        else:
-            step_token_spans = [[0, total_tokens]]
+        step_token_spans = map_char_spans_to_token_spans(
+            self.tokenizer, response_str, valid_response_ids, step_spans_char
+        )
 
         # Convert step_deltas keys to strings for JSON serialization
         step_deltas_str = {str(k): v for k, v in step_deltas.items()}
